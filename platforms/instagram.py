@@ -229,7 +229,9 @@ def _dash_sources(manifest: str) -> tuple[list[dict], list[dict], float | None]:
         ):
             continue
         default_mime = adaptation.get("mimeType", "")
-        defaults = {name: adaptation.get(name, "0") for name in ("width", "height", "bandwidth")}
+        defaults = {
+            name: adaptation.get(name, "0") for name in ("width", "height", "bandwidth")
+        }
         for representation in adaptation.findall("{*}Representation"):
             mime = representation.get("mimeType", default_mime)
             base = representation.findtext("{*}BaseURL")
@@ -253,7 +255,9 @@ def _reel_details(record: dict) -> dict | None:
         dash_info = record.get("dash_info")
         if isinstance(dash_info, dict):
             manifest = dash_info.get("video_dash_manifest")
-    videos, audios, duration = _dash_sources(manifest if isinstance(manifest, str) else "")
+    videos, audios, duration = _dash_sources(
+        manifest if isinstance(manifest, str) else ""
+    )
 
     versions = record.get("video_versions")
     if not isinstance(versions, list):
@@ -264,11 +268,14 @@ def _reel_details(record: dict) -> dict | None:
 
     # Prefer a complete video file. DASH may supply audio as a separate file.
     selected = _best_video(
-        version for version in versions
+        version
+        for version in versions
         if isinstance(version, dict) and media_url_allowed(version.get("url", ""))
     )
     if selected is None:
-        selected = _best_video(video for video in videos if media_url_allowed(video["url"]))
+        selected = _best_video(
+            video for video in videos if media_url_allowed(video["url"])
+        )
     if selected is None:
         return None
 
@@ -277,7 +284,8 @@ def _reel_details(record: dict) -> dict | None:
         media["duration"] = duration
     audio = max(
         (audio for audio in audios if media_url_allowed(audio["url"])),
-        key=itemgetter("bandwidth"), default=None,
+        key=itemgetter("bandwidth"),
+        default=None,
     )
     if audio is not None:
         media["audio_url"] = audio["url"]
@@ -318,7 +326,10 @@ def extract_reel(documents: list[str], shortcode: str) -> dict | None:
             remaining -= 1
             record = stack.pop()
             if isinstance(record, dict):
-                if record.get("code") == shortcode or record.get("shortcode") == shortcode:
+                if (
+                    record.get("code") == shortcode
+                    or record.get("shortcode") == shortcode
+                ):
                     details = _reel_details(record)
                     if details:
                         return details
@@ -355,16 +366,19 @@ async def _check_access(page) -> None:
                 "Instagram requires login. Run 'python server.py login' locally."
             )
     text = (await page.locator("body").inner_text(timeout=10000)).lower()
-    if any(marker in text for marker in (
-        "sorry, this page isn't available",
-        "this account is private",
-        "try again later",
-        "we restrict certain activity",
-        "automated behavior",
-        "confirm it's you",
-        "too many requests",
-        "page isn't available right now",
-    )):
+    if any(
+        marker in text
+        for marker in (
+            "sorry, this page isn't available",
+            "this account is private",
+            "try again later",
+            "we restrict certain activity",
+            "automated behavior",
+            "confirm it's you",
+            "too many requests",
+            "page isn't available right now",
+        )
+    ):
         raise RuntimeError(
             "Instagram reports unavailable content or an access restriction. "
             "Stopped without retrying; check the site manually."
@@ -388,8 +402,8 @@ async def _wait_for_media(page) -> None:
         pass  # Standard metadata may still be available even without visible media.
 
 
+# Replace visible media with data for the exact reel, when available.
 async def _add_reel_details(page, snapshot: dict, shortcode: str) -> None:
-    # Replace visible media with data for the exact reel, when available.
     documents = await page.locator(
         'script[type="application/json"]'
     ).all_text_contents()
