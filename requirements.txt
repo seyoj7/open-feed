@@ -6,3 +6,6 @@ keyring==25.7.0
 faster-whisper==1.2.1
 # faster-whisper 1.2.1 needs av.open(metadata_errors=...)
 av==18.1.1
+# Groq's OpenAI-compatible multipart API; also used by FastMCP.
+httpx==0.29.0
+python-dotenv==1.2.4

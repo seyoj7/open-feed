@@ -131,6 +131,7 @@ class MediaService:
                 audio_stream = audio_input.streams.audio[0]
                 video_output = output.add_stream_from_template(video_stream)
                 audio_output = output.add_stream_from_template(audio_stream)
+
                 def video_packets():
                     for packet in video_input.demux(video_stream):
                         if packet.dts is not None:

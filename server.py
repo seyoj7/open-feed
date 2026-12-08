@@ -178,7 +178,7 @@ class OpenFeed:
                 if any(not other.done() for other in self._reel_jobs.values()):
                     return {
                         "status": "processing",
-                        "message": "Another reel is being transcribed locally.",
+                        "message": "Another reel is being transcribed.",
                         "next_step": "Call get_instagram_content again with this URL and refresh=false. "
                         "Wait for status=complete before summarizing the video's speech.",
                     }
@@ -214,7 +214,7 @@ class OpenFeed:
         except asyncio.TimeoutError:
             return {
                 "status": "processing",
-                "message": "Audio transcription is running locally.",
+                "message": "Audio transcription is running.",
                 "next_step": "Call get_instagram_content again with this URL and refresh=false. "
                 "Wait for status=complete before summarizing the video's speech.",
             }
@@ -477,7 +477,7 @@ def create_server(settings: dict | None = None) -> FastMCP:
                 "Get permitted post/reel content, including reel audio transcription by default.\n"
                 "\n"
                 "Requires a local manual login for new fetches. Carousel extraction is best effort.\n"
-                "For reels, automatically download/reuse the video and transcribe locally. Read\n"
+                "For reels, automatically download/reuse the video and transcribe with the configured backend. Read\n"
                 "transcription.text when status=complete; if processing, call this tool again with\n"
                 "refresh=false until complete. Do not summarize only the caption as the video's speech.\n"
                 "Includes six timestamped JPEG image samples for reels. These are partial visual coverage.\n"
@@ -539,10 +539,12 @@ def create_server(settings: dict | None = None) -> FastMCP:
         Tool.from_function(
             transcribe_video,
             description=(
-                "Transcribe a local video/audio file inside storage/downloads on CPU, without a cloud API.\n"
+                "Transcribe a local video/audio file inside storage/downloads with the configured backend.\n"
                 "\n"
-                "Accepts a download path or a filename in that directory. Models must be prepared locally first.\n"
-                "Limit: 100 MiB and 30 minutes. Language is optional, e.g. en or hi. Returns timestamps and text."
+                "Accepts a download path or a filename in that directory. Local CPU is the default; Groq uploads audio.\n"
+                "Prepare the local model first, or configure GROQ_API_KEY for Groq.\n"
+                "Limit: 100 MiB and 30 minutes; Groq extracted audio uploads must fit 25 MB. "
+                "Language is optional, e.g. en or hi. Returns timestamps and text."
             ),
         )
     )
