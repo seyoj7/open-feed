@@ -1,0 +1,5 @@
+storage
+.venv
+.env
+__pycache__
+GUIDE.md
