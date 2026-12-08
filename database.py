@@ -57,7 +57,7 @@ class Database:
                    url=excluded.url, data=excluded.data, fetched_at=excluded.fetched_at""",
                 (
                     content["id"],
-                    content["platform"],
+                    content.get("platform", content["id"].split(":", 1)[0]),
                     content["url"],
                     json.dumps(content, ensure_ascii=False),
                     content["fetched_at"],

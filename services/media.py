@@ -7,7 +7,7 @@ import socket
 import tempfile
 import uuid
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from http.client import HTTPException
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -19,7 +19,7 @@ from platforms.instagram import media_url_allowed
 def validate_remote_url(url: str) -> None:
     if not media_url_allowed(url):
         raise ValueError("Only HTTPS Instagram media CDN URLs are supported.")
-    addresses = socket.getaddrinfo(urlsplit(url).hostname, 443, type=socket.SOCK_STREAM)
+    addresses = socket.getaddrinfo(urlsplit(url).hostname, None, type=socket.SOCK_STREAM)
     if not addresses or any(
         not ipaddress.ip_address(item[4][0]).is_global for item in addresses
     ):
@@ -39,7 +39,7 @@ class MediaService:
         self.settings = settings
 
     def download(self, media: dict) -> dict:
-        if media.get("source") != "page_data" or media.get("kind") != "video":
+        if media.get("kind") != "video":
             return self._download_file(media)
         files = []
         keep = None
@@ -209,7 +209,7 @@ class MediaService:
                 elif getattr(response, "status", 200) == 206:
                     raise ValueError("CDN returned an unverifiable partial media file.")
                 length = response.headers.get("Content-Length")
-                if limit <= 0 or (length and int(length) > limit):
+                if length and int(length) > limit:
                     raise ValueError("Media exceeds the 100 MiB download limit.")
                 self.settings["downloads"].mkdir(
                     parents=True,
@@ -245,7 +245,7 @@ class MediaService:
                     "bytes": total,
                     "content_type": content_type,
                 }
-        except (HTTPError, URLError, TimeoutError, OSError, HTTPException) as error:
+        except (OSError, HTTPException) as error:
             if isinstance(error, HTTPError):
                 error.close()
             # Signed CDN URLs must not appear in error messages sent to clients/logs.

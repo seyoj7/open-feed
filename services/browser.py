@@ -147,21 +147,19 @@ class BrowserService:
                             "Login cancelled: browser closed before a session was saved."
                         ) from None
                     raise
+                page_urls = [urlsplit(tab.url) for tab in pages]
+                instagram_urls = [
+                    url for url in page_urls
+                    if url.scheme == "https"
+                    and url.hostname in {"www.instagram.com", "instagram.com"}
+                ]
                 logged_in_page = any(
-                    urlsplit(tab.url).scheme == "https"
-                    and urlsplit(tab.url).hostname
-                    in {"www.instagram.com", "instagram.com"}
-                    and not any(
-                        part in urlsplit(tab.url).path for part in LOGIN_BLOCKED_PATHS
-                    )
-                    for tab in pages
+                    not any(part in url.path for part in LOGIN_BLOCKED_PATHS)
+                    for url in instagram_urls
                 )
                 verification_pending = any(
-                    urlsplit(tab.url).hostname in {"www.instagram.com", "instagram.com"}
-                    and any(
-                        part in urlsplit(tab.url).path for part in VERIFICATION_PATHS
-                    )
-                    for tab in pages
+                    any(part in url.path for part in VERIFICATION_PATHS)
+                    for url in instagram_urls
                 )
                 if (
                     has_session_cookie(state)

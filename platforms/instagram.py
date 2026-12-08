@@ -1,8 +1,14 @@
-import asyncio
+# Read permitted Instagram pages and turn their content into plain dictionaries.
+# Posts use visible page elements; reels can also use JSON embedded in the page.
+# All media URLs are checked before they are returned for downloading.
+
 import json
 import math
 import re
+from collections.abc import Iterable
 from datetime import datetime, timezone
+from itertools import chain
+from operator import itemgetter
 from xml.etree import ElementTree
 from urllib.parse import urlsplit
 
@@ -11,21 +17,21 @@ from playwright.async_api import TimeoutError as BrowserTimeout
 from services.browser import BrowserService, LOGIN_BLOCKED_PATHS
 
 
+# Return the canonical URL, post shortcode, and route (p or reel).
 def normalize_url(url: str) -> tuple[str, str, str]:
+    match = None
     try:
         parsed = urlsplit(url)
-        if (
-            parsed.scheme != "https"
-            or parsed.hostname not in {"instagram.com", "www.instagram.com"}
-            or parsed.username
-            or parsed.password
-            or parsed.port not in (None, 443)
-        ):
-            raise ValueError
-        match = re.fullmatch(r"/(p|reel|reels)/([A-Za-z0-9_-]{1,64})/?", parsed.path)
-        if not match:
-            raise ValueError
+        if parsed.scheme == "https" and parsed.hostname in {
+            "instagram.com",
+            "www.instagram.com",
+        }:
+            match = re.fullmatch(
+                r"/(p|reel|reels)/([A-Za-z0-9_-]{1,64})/?", parsed.path
+            )
     except ValueError:
+        pass
+    if not match:
         raise ValueError(
             "Use an HTTPS Instagram /p/SHORTCODE/ or /reel/SHORTCODE/ URL."
         ) from None
@@ -34,35 +40,30 @@ def normalize_url(url: str) -> tuple[str, str, str]:
     return f"https://www.instagram.com/{route}/{shortcode}/", shortcode, route
 
 
+# Allow only HTTPS media hosted on Instagram's supported CDN domains.
 def media_url_allowed(url: str) -> bool:
     try:
         parsed = urlsplit(url)
-        host = parsed.hostname or ""
-        return bool(
-            parsed.scheme == "https"
-            and not parsed.username
-            and not parsed.password
-            and parsed.port in (None, 443)
-            and any(
-                host == domain or host.endswith("." + domain)
-                for domain in ("cdninstagram.com", "fbcdn.net")
-            )
-        )
     except ValueError:
         return False
+    host = parsed.hostname or ""
+    return parsed.scheme == "https" and any(
+        host == domain or host.endswith("." + domain)
+        for domain in ("cdninstagram.com", "fbcdn.net")
+    )
 
 
-# Read visible post elements and standard metadata, without private API endpoints.
+# JavaScript run by page.evaluate() inside the browser. It reads visible post
+# elements and standard metadata without calling private API endpoints.
 EXTRACT_PAGE = r"""() => {
     const meta = key => document.querySelector(`meta[property="${key}"]`)?.content || '';
-    const article = document.querySelector('article');
-    const scope = article || document.querySelector('main');
+    const scope = document.querySelector('article') || document.querySelector('main');
     const visible = el => el.getClientRects().length > 0;
+    const currentPost = location.pathname.match(/^\/(?:p|reel|reels)\/([^/]+)/);
     const belongsToPost = el => {
         const link = el.closest('a[href]');
         if (!link) return true;
         const linkedPost = new URL(link.href, location.href).pathname.match(/^\/(?:p|reel|reels)\/([^/]+)/);
-        const currentPost = location.pathname.match(/^\/(?:p|reel|reels)\/([^/]+)/);
         return !linkedPost || (currentPost && linkedPost[1] === currentPost[1]);
     };
     const media = [];
@@ -70,7 +71,7 @@ EXTRACT_PAGE = r"""() => {
         for (const video of scope.querySelectorAll('video')) {
             if (visible(video) && belongsToPost(video)) media.push({kind: 'video',
                 url: video.currentSrc || video.src || video.querySelector('source')?.src || '',
-                thumbnail: video.poster || null, alt: ''});
+                thumbnail: video.poster || null});
         }
         for (const img of scope.querySelectorAll('img')) {
             const box = img.getBoundingClientRect();
@@ -78,87 +79,79 @@ EXTRACT_PAGE = r"""() => {
                 && img.naturalWidth >= 200 && img.naturalHeight >= 200
                 && box.width >= 200 && box.height >= 120)
                 media.push({kind: 'image', url: img.currentSrc || img.src,
-                    thumbnail: null, alt: img.alt || ''});
+                    thumbnail: null});
         }
     }
     const video = meta('og:video:secure_url') || meta('og:video');
-    if (video) media.push({kind: 'video', url: video, thumbnail: meta('og:image') || null, alt: ''});
-    if (!media.length && meta('og:image'))
-        media.push({kind: 'image', url: meta('og:image'), thumbnail: null, alt: ''});
+    const image = meta('og:image');
+    if (video) media.push({kind: 'video', url: video, thumbnail: image || null});
+    if (!media.length && image)
+        media.push({kind: 'image', url: image, thumbnail: null});
     return {caption: scope?.querySelector('h1')?.textContent?.trim() || '',
         description: meta('og:description'), media,
         published_at: scope?.querySelector('time')?.dateTime || null,
-        author: meta('instapp:owner_user_name') || null,
-        title: meta('og:title')};
+        author: meta('instapp:owner_user_name') || null};
 }"""
 
 
+# Clean a page snapshot and build the result saved by OpenFeed.
 def build_content(snapshot: dict, url: str, shortcode: str, route: str) -> dict:
     caption = snapshot.get("caption") or ""
-    caption_source = snapshot.get("caption_source", "page") if caption else "metadata"
     if not caption:
         description = snapshot.get("description") or ""
         quoted = re.search(r':\s*["“]([\s\S]*)["”]\s*$', description)
         caption = quoted.group(1) if quoted else description
-    media, seen = [], set()
-    warnings = []
+    media = []
+    seen = set()
     for item in snapshot.get("media", []):
-        if item.get("kind") not in {"image", "video"}:
+        kind = item.get("kind")
+        if kind not in {"image", "video"}:
             continue
         source = item.get("url", "")
         if not media_url_allowed(source):
-            if item["kind"] == "video":
-                warnings.append(
-                    "Video has no supported direct media URL (it may use blob/DASH playback)."
-                )
             continue
-        identity = (item["kind"], urlsplit(source).hostname, urlsplit(source).path)
+
+        parsed_source = urlsplit(source)
+        identity = (kind, parsed_source.hostname, parsed_source.path)
         if identity in seen:
             continue
         seen.add(identity)
         thumbnail = item.get("thumbnail")
-        media.append(
-            {
-                "kind": item["kind"],
-                "url": source,
-                "thumbnail": (
-                    thumbnail if thumbnail and media_url_allowed(thumbnail) else None
-                ),
-                "alt": item.get("alt", ""),
-            }
-        )
-        if item.get("source") == "page_data" and item["kind"] == "video":
-            media[-1]["source"] = "page_data"
+        cleaned_item = {
+            "kind": kind,
+            "url": source,
+            "thumbnail": (
+                thumbnail if thumbnail and media_url_allowed(thumbnail) else None
+            ),
+        }
+        if kind == "video":
             if "duration" in item:
-                media[-1]["duration"] = item["duration"]
-            if item.get("audio_url"):
-                if not media_url_allowed(item["audio_url"]):
-                    raise RuntimeError(
-                        "Reel audio is outside the supported media hosts."
-                    )
-                media[-1]["audio_url"] = item["audio_url"]
+                cleaned_item["duration"] = item["duration"]
+            audio_url = item.get("audio_url")
+            if audio_url and media_url_allowed(audio_url):
+                cleaned_item["audio_url"] = audio_url
+        media.append(cleaned_item)
     if not caption and not media:
         raise RuntimeError(
             "No accessible post content found. The post may be unavailable or the page layout changed."
         )
-    if not media:
-        warnings.append(
-            "No supported media URL found; only text metadata was retrieved."
-        )
     return {
         "id": f"instagram:{shortcode}",
-        "platform": "instagram",
         "url": url,
         "type": "reel" if route == "reel" else "post",
         "author": snapshot.get("author"),
         "caption": caption,
-        "caption_source": caption_source,
         "published_at": snapshot.get("published_at"),
         "media": media,
-        "warnings": list(dict.fromkeys(warnings)),
+        "warnings": (
+            []
+            if media
+            else ["No supported media URL found; only text metadata was retrieved."]
+        ),
     }
 
 
+# Treat missing, nonnumeric, and infinite page values as zero.
 def _number(value) -> float:
     if not isinstance(value, (int, float)):
         return 0
@@ -169,42 +162,52 @@ def _number(value) -> float:
         return 0
 
 
-def _best_video(versions: list[dict]) -> dict | None:
-    versions = [
-        item
-        for item in versions
-        if isinstance(item, dict) and isinstance(item.get("url"), str)
-    ]
-    if not versions:
-        return None
-    versions.sort(
-        key=lambda item: _number(item.get("width")) * _number(item.get("height"))
-    )
-    modest = [
-        item
-        for item in versions
-        if _number(item.get("width")) <= 720 and _number(item.get("height")) <= 1280
-    ]
-    return modest[-1] if modest else versions[0]
+# Choose the largest video up to 720 × 1280, or the smallest available.
+def _best_video(versions: Iterable[dict]) -> dict | None:
+    smallest = None
+    smallest_area = 0
+    modest = None
+    modest_area = 0
+    for item in versions:
+        if not isinstance(item, dict) or not isinstance(item.get("url"), str):
+            continue
+        width = _number(item.get("width"))
+        height = _number(item.get("height"))
+        area = width * height
+
+        # Keep the first smallest video, matching the original stable sort.
+        if smallest is None or area < smallest_area:
+            smallest, smallest_area = item, area
+        # For videos within the size limit, the last equal-sized video wins.
+        if width <= 720 and height <= 1280 and (modest is None or area >= modest_area):
+            modest, modest_area = item, area
+    return modest if modest is not None else smallest
 
 
+# Remove an optional XML namespace from a tag name.
+def _xml_tag(element) -> str:
+    return element.tag.rsplit("}", 1)[-1]
+
+
+# Read complete video/audio files from DASH XML, a playback description.
+# Protected, live, and segmented playback are deliberately unsupported.
 def _dash_sources(manifest: str) -> tuple[list[dict], list[dict], float | None]:
     if not manifest or len(manifest) > 2_000_000:
         return [], [], None
-    if "<!DOCTYPE" in manifest.upper() or "<!ENTITY" in manifest.upper():
+    upper_manifest = manifest.upper()
+    if "<!DOCTYPE" in upper_manifest or "<!ENTITY" in upper_manifest:
         raise ValueError("Unsupported video manifest declarations.")
     try:
         root = ElementTree.fromstring(manifest)
     except ElementTree.ParseError:
         return [], [], None
-    tag = lambda element: element.tag.rsplit("}", 1)[-1]
-    if tag(root) != "MPD":
+    if _xml_tag(root) != "MPD":
         return [], [], None
-    if any(tag(element) == "ContentProtection" for element in root.iter()):
+    if any(_xml_tag(element) == "ContentProtection" for element in root.iter()):
         raise ValueError("Protected video playback is not supported.")
     if root.get("type", "static") != "static":
         raise ValueError("Live video playback is not supported.")
-    periods = [element for element in root if tag(element) == "Period"]
+    periods = root.findall("{*}Period")
     if len(periods) != 1:
         return [], [], None
     duration = None
@@ -217,32 +220,24 @@ def _dash_sources(manifest: str) -> tuple[list[dict], list[dict], float | None]:
             float(value or 0) * scale
             for value, scale in zip(match.groups(), (3600, 60, 1))
         )
-    videos, audios = [], []
-    for adaptation in periods[0]:
-        if tag(adaptation) != "AdaptationSet":
-            continue
+    videos = []
+    audios = []
+    for adaptation in periods[0].findall("{*}AdaptationSet"):
         if any(
-            tag(element) in {"SegmentTemplate", "SegmentList"}
+            _xml_tag(element) in {"SegmentTemplate", "SegmentList"}
             for element in adaptation.iter()
         ):
             continue
-        for representation in adaptation:
-            if tag(representation) != "Representation":
-                continue
-            mime = representation.get("mimeType", adaptation.get("mimeType", ""))
-            base = next(
-                (
-                    element.text
-                    for element in representation
-                    if tag(element) == "BaseURL"
-                ),
-                None,
-            )
+        default_mime = adaptation.get("mimeType", "")
+        defaults = {name: adaptation.get(name, "0") for name in ("width", "height", "bandwidth")}
+        for representation in adaptation.findall("{*}Representation"):
+            mime = representation.get("mimeType", default_mime)
+            base = representation.findtext("{*}BaseURL")
             if not base:
                 continue
             item: dict = {"url": base.strip()}
             for name in ("width", "height", "bandwidth"):
-                value = representation.get(name, adaptation.get(name, "0"))
+                value = representation.get(name, defaults[name])
                 item[name] = int(value) if value.isdigit() else 0
             if mime == "video/mp4":
                 videos.append(item)
@@ -251,6 +246,63 @@ def _dash_sources(manifest: str) -> tuple[list[dict], list[dict], float | None]:
     return videos, audios, duration
 
 
+# Read media and caption from one record belonging to the requested reel.
+def _reel_details(record: dict) -> dict | None:
+    manifest = record.get("video_dash_manifest")
+    if not manifest:
+        dash_info = record.get("dash_info")
+        if isinstance(dash_info, dict):
+            manifest = dash_info.get("video_dash_manifest")
+    videos, audios, duration = _dash_sources(manifest if isinstance(manifest, str) else "")
+
+    versions = record.get("video_versions")
+    if not isinstance(versions, list):
+        versions = []
+    video_url = record.get("video_url")
+    if isinstance(video_url, str):
+        versions = chain(versions, ({"url": video_url},))
+
+    # Prefer a complete video file. DASH may supply audio as a separate file.
+    selected = _best_video(
+        version for version in versions
+        if isinstance(version, dict) and media_url_allowed(version.get("url", ""))
+    )
+    if selected is None:
+        selected = _best_video(video for video in videos if media_url_allowed(video["url"]))
+    if selected is None:
+        return None
+
+    media: dict = {"kind": "video", "url": selected["url"]}
+    if duration and math.isfinite(duration) and duration > 0:
+        media["duration"] = duration
+    audio = max(
+        (audio for audio in audios if media_url_allowed(audio["url"])),
+        key=itemgetter("bandwidth"), default=None,
+    )
+    if audio is not None:
+        media["audio_url"] = audio["url"]
+
+    caption = record.get("caption")
+    if isinstance(caption, dict):
+        caption = caption.get("text", "")
+    if not isinstance(caption, str):
+        caption = ""
+
+    user = record.get("user") or record.get("owner") or {}
+    author = user.get("username") if isinstance(user, dict) else None
+    details = {"media": [media], "caption": caption, "author": author}
+    taken_at = _number(record.get("taken_at"))
+    if taken_at > 0:
+        try:
+            details["published_at"] = datetime.fromtimestamp(
+                taken_at, timezone.utc
+            ).isoformat()
+        except (ValueError, OverflowError, OSError):
+            pass  # Ignore dates that cannot be represented on this system.
+    return details
+
+
+# Find the requested reel in JSON embedded in the page, ignoring recommendations.
 def extract_reel(documents: list[str], shortcode: str) -> dict | None:
     remaining = 200_000
     for document in documents:
@@ -260,85 +312,35 @@ def extract_reel(documents: list[str], shortcode: str) -> dict | None:
             stack = [json.loads(document)]
         except (ValueError, RecursionError):
             continue
-        while stack and remaining:
+
+        # Preserve depth-first order with a shared budget across all documents.
+        while stack:
             remaining -= 1
             record = stack.pop()
-            if isinstance(record, list):
-                stack.extend(item for item in record if isinstance(item, (dict, list)))
-                continue
-            if not isinstance(record, dict):
-                continue
-            if record.get("code") != shortcode and record.get("shortcode") != shortcode:
-                stack.extend(
-                    value
-                    for value in record.values()
-                    if isinstance(value, (dict, list))
-                )
-                continue
-            dash_info = record.get("dash_info") or {}
-            manifest = (
-                record.get("video_dash_manifest")
-                or (
-                    dash_info.get("video_dash_manifest")
-                    if isinstance(dash_info, dict)
-                    else ""
-                )
-                or ""
-            )
-            videos, audios, duration = _dash_sources(
-                manifest if isinstance(manifest, str) else ""
-            )
-            versions = record.get("video_versions") or []
-            versions = versions if isinstance(versions, list) else []
-            if isinstance(record.get("video_url"), str):
-                versions = [*versions, {"url": record["video_url"]}]
-            progressive = _best_video(
-                [
-                    item
-                    for item in versions
-                    if isinstance(item, dict) and media_url_allowed(item.get("url", ""))
-                ]
-            )
-            selected = progressive or _best_video(
-                [item for item in videos if media_url_allowed(item["url"])]
-            )
-            if selected is None:
-                continue
-            media: dict = {
-                "kind": "video",
-                "url": selected["url"],
-                "source": "page_data",
-            }
-            if duration and math.isfinite(duration) and duration > 0:
-                media["duration"] = duration
-            if audios:
-                audio = max(audios, key=lambda item: item["bandwidth"])
-                if not media_url_allowed(audio["url"]):
-                    raise ValueError("Reel audio is outside the supported media hosts.")
-                media["audio_url"] = audio["url"]
-            caption = record.get("caption")
-            caption = caption.get("text", "") if isinstance(caption, dict) else caption
-            user = record.get("user") or record.get("owner") or {}
-            details = {
-                "media": [media],
-                "caption": caption if isinstance(caption, str) else "",
-                "author": user.get("username") if isinstance(user, dict) else None,
-            }
-            taken_at = _number(record.get("taken_at"))
-            if taken_at > 0:
-                try:
-                    details["published_at"] = datetime.fromtimestamp(
-                        taken_at, timezone.utc
-                    ).isoformat()
-                except (ValueError, OverflowError, OSError):
-                    pass
-            return details
+            if isinstance(record, dict):
+                if record.get("code") == shortcode or record.get("shortcode") == shortcode:
+                    details = _reel_details(record)
+                    if details:
+                        return details
+                children = record.values()
+            elif isinstance(record, list):
+                children = record
+            else:
+                children = ()
+
+            if not remaining:
+                return None
+            stack.extend(child for child in children if isinstance(child, (dict, list)))
     return None
 
 
+# Stop on login prompts, challenges, unavailable posts, or access limits.
 async def _check_access(page) -> None:
     parsed = urlsplit(page.url)
-    if parsed.hostname not in {"www.instagram.com", "instagram.com"}:
+    if parsed.scheme != "https" or parsed.hostname not in {
+        "www.instagram.com",
+        "instagram.com",
+    }:
         raise RuntimeError(
             "Instagram redirected outside the supported website. Stopped."
         )
@@ -347,12 +349,13 @@ async def _check_access(page) -> None:
             "Login or an account challenge is required. Run 'python server.py login' locally."
         )
     login = page.locator('input[name="username"], input[type="password"]')
-    if await login.count() and await login.first.is_visible():
-        raise RuntimeError(
-            "Instagram requires login. Run 'python server.py login' locally."
-        )
+    for field in await login.all():
+        if await field.is_visible():
+            raise RuntimeError(
+                "Instagram requires login. Run 'python server.py login' locally."
+            )
     text = (await page.locator("body").inner_text(timeout=10000)).lower()
-    for marker in (
+    if any(marker in text for marker in (
         "sorry, this page isn't available",
         "this account is private",
         "try again later",
@@ -361,14 +364,103 @@ async def _check_access(page) -> None:
         "confirm it's you",
         "too many requests",
         "page isn't available right now",
-    ):
-        if marker in text:
-            raise RuntimeError(
-                "Instagram reports unavailable content or an access restriction. "
-                "Stopped without retrying; check the site manually."
+    )):
+        raise RuntimeError(
+            "Instagram reports unavailable content or an access restriction. "
+            "Stopped without retrying; check the site manually."
+        )
+
+
+# Give visible images or video time to load before reading the page.
+async def _wait_for_media(page) -> None:
+    try:
+        await page.wait_for_function(
+            """() => {
+                const scope = document.querySelector('article') || document.querySelector('main');
+                return scope && (
+                    [...scope.querySelectorAll('img')].some(img => img.complete && img.naturalWidth >= 200)
+                    || [...scope.querySelectorAll('video')].some(video => video.currentSrc || video.src)
+                );
+            }""",
+            timeout=10000,
+        )
+    except BrowserTimeout:
+        pass  # Standard metadata may still be available even without visible media.
+
+
+async def _add_reel_details(page, snapshot: dict, shortcode: str) -> None:
+    # Replace visible media with data for the exact reel, when available.
+    documents = await page.locator(
+        'script[type="application/json"]'
+    ).all_text_contents()
+    try:
+        details = extract_reel(documents, shortcode)
+    except ValueError as error:
+        raise RuntimeError(str(error)) from None
+    if not details:
+        return
+
+    snapshot["media"] = details["media"]
+    for field in ("caption", "author", "published_at"):
+        if details.get(field):
+            snapshot[field] = details[field]
+
+
+# Add up to 19 more slides to the first slide already in the snapshot.
+# Scope the button to the article so we never navigate to another post.
+async def _collect_carousel(page, snapshot: dict) -> list[str]:
+    next_button = page.locator(
+        'article button:has(svg[aria-label="Next"]), '
+        'article [role="button"]:has(svg[aria-label="Next"]), '
+        'article button[aria-label="Next"]'
+    ).first
+    known_urls = {item.get("url") for item in snapshot["media"]}
+    for _ in range(19):
+        if not await next_button.is_visible():
+            return []
+
+        await next_button.click(timeout=5000)
+        try:
+            await page.wait_for_function(
+                """knownUrls => {
+                    const article = document.querySelector('article');
+                    if (!article) return false;
+                    const known = new Set(knownUrls);
+                    return [...article.querySelectorAll('img, video')].some(media => {
+                        const url = media.currentSrc || media.src || media.querySelector('source')?.src;
+                        if (!url || known.has(url) || !media.getClientRects().length)
+                            return false;
+                        if (media.tagName === 'VIDEO') return media.readyState >= 2;
+                        const box = media.getBoundingClientRect();
+                        return !media.closest('header') && media.complete
+                            && media.naturalWidth >= 200 && media.naturalHeight >= 200
+                            && box.width >= 200 && box.height >= 120;
+                    });
+                }""",
+                arg=list(known_urls),
+                timeout=10000,
             )
+        except BrowserTimeout:
+            await _check_access(page)
+            return [
+                "Carousel did not expose another loaded slide; returned the items loaded so far."
+            ]
+        await _check_access(page)
+        slide = await page.evaluate(EXTRACT_PAGE)
+        new_items = [
+            item for item in slide["media"] if item.get("url") not in known_urls
+        ]
+        if not new_items:
+            return [
+                "Carousel did not expose another slide; returned the items loaded so far."
+            ]
+        snapshot["media"].extend(new_items)
+        known_urls.update(item.get("url") for item in new_items)
+
+    return ["Carousel inspection is limited to 20 slides."]
 
 
+# Open an authorized post, read its content, and return a consistent result.
 async def fetch_instagram(browser: BrowserService, url: str) -> dict:
     canonical, shortcode, route = normalize_url(url)
     async with browser.authenticated() as context:
@@ -380,72 +472,18 @@ async def fetch_instagram(browser: BrowserService, url: str) -> dict:
             raise RuntimeError(
                 "Instagram refused the request or the content is unavailable. No retry was made."
             )
+
         await _check_access(page)
-        try:
-            await page.locator("article, main").first.wait_for(timeout=10000)
-            await page.wait_for_function(
-                """() => {
-                const scope = document.querySelector('article') || document.querySelector('main');
-                return scope && (
-                    [...scope.querySelectorAll('img')].some(img => img.complete && img.naturalWidth >= 200)
-                    || [...scope.querySelectorAll('video')].some(video => video.currentSrc || video.src)
-                );
-            }""",
-                timeout=10000,
-            )
-        except BrowserTimeout:
-            pass  # Fall back to standard metadata when no post media becomes ready.
+        await _wait_for_media(page)
         await _check_access(page)
         snapshot = await page.evaluate(EXTRACT_PAGE)
-        if route == "reel":
-            try:
-                details = extract_reel(
-                    await page.locator(
-                        'script[type="application/json"]'
-                    ).all_text_contents(),
-                    shortcode,
-                )
-            except ValueError as error:
-                raise RuntimeError(str(error)) from None
-            if details:
-                # Exact-shortcode page data avoids selecting preloaded recommendations.
-                snapshot["media"] = details["media"]
-                for field in ("caption", "author", "published_at"):
-                    if details.get(field):
-                        snapshot[field] = details[field]
-                if details.get("caption"):
-                    snapshot["caption_source"] = "page_data"
+
         warnings = []
-        # Only advance a carousel inside the post, never the page's next-post control.
-        for _ in range(19):
-            if route == "reel":
-                break
-            next_button = page.locator(
-                'article button:has(svg[aria-label="Next"]), '
-                'article [role="button"]:has(svg[aria-label="Next"]), '
-                'article button[aria-label="Next"]'
-            )
-            if (
-                not await next_button.count()
-                or not await next_button.first.is_visible()
-            ):
-                break
-            await next_button.first.click(timeout=5000)
-            await asyncio.sleep(1)
-            await _check_access(page)
-            slide = await page.evaluate(EXTRACT_PAGE)
-            before = {item.get("url") for item in snapshot["media"]}
-            new_items = [
-                item for item in slide["media"] if item.get("url") not in before
-            ]
-            if not new_items:
-                warnings.append(
-                    "Carousel did not expose another slide; returned the items loaded so far."
-                )
-                break
-            snapshot["media"].extend(new_items)
+        if route == "reel":
+            await _add_reel_details(page, snapshot, shortcode)
         else:
-            warnings.append("Carousel inspection is limited to 20 slides.")
+            warnings = await _collect_carousel(page, snapshot)
+
         await _check_access(page)
         result = build_content(snapshot, canonical, shortcode, route)
         result["warnings"].extend(warnings)

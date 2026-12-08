@@ -1,4 +1,3 @@
-import os
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -6,7 +5,7 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
 
 MODEL = "small"
-HEADLESS = True
+HEADLESS = False
 WINDOW_SIZE = (1420, 980)
 TRANSCRIPTION_BACKEND = "groq"
 REQUEST_INTERVAL = 5.0
