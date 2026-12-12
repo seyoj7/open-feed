@@ -1,7 +1,3 @@
-# Read permitted Instagram pages and turn their content into plain dictionaries.
-# Posts use visible page elements; reels can also use JSON embedded in the page.
-# All media URLs are checked before they are returned for downloading.
-
 import json
 import math
 import re
@@ -17,7 +13,6 @@ from playwright.async_api import TimeoutError as BrowserTimeout
 from services.browser import BrowserService, LOGIN_BLOCKED_PATHS
 
 
-# Return the canonical URL, post shortcode, and route (p or reel).
 def normalize_url(url: str) -> tuple[str, str, str]:
     match = None
     try:
@@ -40,7 +35,6 @@ def normalize_url(url: str) -> tuple[str, str, str]:
     return f"https://www.instagram.com/{route}/{shortcode}/", shortcode, route
 
 
-# Allow only HTTPS media hosted on Instagram's supported CDN domains.
 def media_url_allowed(url: str) -> bool:
     try:
         parsed = urlsplit(url)
@@ -53,8 +47,6 @@ def media_url_allowed(url: str) -> bool:
     )
 
 
-# JavaScript run by page.evaluate() inside the browser. It reads visible post
-# elements and standard metadata without calling private API endpoints.
 EXTRACT_PAGE = r"""() => {
     const meta = key => document.querySelector(`meta[property="${key}"]`)?.content || '';
     const scope = document.querySelector('article') || document.querySelector('main');
@@ -94,7 +86,6 @@ EXTRACT_PAGE = r"""() => {
 }"""
 
 
-# Clean a page snapshot and build the result saved by OpenFeed.
 def build_content(snapshot: dict, url: str, shortcode: str, route: str) -> dict:
     caption = snapshot.get("caption") or ""
     if not caption:
@@ -151,7 +142,6 @@ def build_content(snapshot: dict, url: str, shortcode: str, route: str) -> dict:
     }
 
 
-# Treat missing, nonnumeric, and infinite page values as zero.
 def _number(value) -> float:
     if not isinstance(value, (int, float)):
         return 0
@@ -162,7 +152,6 @@ def _number(value) -> float:
         return 0
 
 
-# Choose the largest video up to 720 × 1280, or the smallest available.
 def _best_video(versions: Iterable[dict]) -> dict | None:
     smallest = None
     smallest_area = 0
@@ -175,22 +164,17 @@ def _best_video(versions: Iterable[dict]) -> dict | None:
         height = _number(item.get("height"))
         area = width * height
 
-        # Keep the first smallest video, matching the original stable sort.
         if smallest is None or area < smallest_area:
             smallest, smallest_area = item, area
-        # For videos within the size limit, the last equal-sized video wins.
         if width <= 720 and height <= 1280 and (modest is None or area >= modest_area):
             modest, modest_area = item, area
     return modest if modest is not None else smallest
 
 
-# Remove an optional XML namespace from a tag name.
 def _xml_tag(element) -> str:
     return element.tag.rsplit("}", 1)[-1]
 
 
-# Read complete video/audio files from DASH XML, a playback description.
-# Protected, live, and segmented playback are deliberately unsupported.
 def _dash_sources(manifest: str) -> tuple[list[dict], list[dict], float | None]:
     if not manifest or len(manifest) > 2_000_000:
         return [], [], None
@@ -248,7 +232,6 @@ def _dash_sources(manifest: str) -> tuple[list[dict], list[dict], float | None]:
     return videos, audios, duration
 
 
-# Read media and caption from one record belonging to the requested reel.
 def _reel_details(record: dict) -> dict | None:
     manifest = record.get("video_dash_manifest")
     if not manifest:
@@ -266,7 +249,6 @@ def _reel_details(record: dict) -> dict | None:
     if isinstance(video_url, str):
         versions = chain(versions, ({"url": video_url},))
 
-    # Prefer a complete video file. DASH may supply audio as a separate file.
     selected = _best_video(
         version
         for version in versions
@@ -306,11 +288,10 @@ def _reel_details(record: dict) -> dict | None:
                 taken_at, timezone.utc
             ).isoformat()
         except (ValueError, OverflowError, OSError):
-            pass  # Ignore dates that cannot be represented on this system.
+            pass
     return details
 
 
-# Find the requested reel in JSON embedded in the page, ignoring recommendations.
 def extract_reel(documents: list[str], shortcode: str) -> dict | None:
     remaining = 200_000
     for document in documents:
@@ -321,7 +302,6 @@ def extract_reel(documents: list[str], shortcode: str) -> dict | None:
         except (ValueError, RecursionError):
             continue
 
-        # Preserve depth-first order with a shared budget across all documents.
         while stack:
             remaining -= 1
             record = stack.pop()
@@ -345,7 +325,6 @@ def extract_reel(documents: list[str], shortcode: str) -> dict | None:
     return None
 
 
-# Stop on login prompts, challenges, unavailable posts, or access limits.
 async def _check_access(page) -> None:
     parsed = urlsplit(page.url)
     if parsed.scheme != "https" or parsed.hostname not in {
@@ -385,7 +364,6 @@ async def _check_access(page) -> None:
         )
 
 
-# Give visible images or video time to load before reading the page.
 async def _wait_for_media(page) -> None:
     try:
         await page.wait_for_function(
@@ -399,10 +377,9 @@ async def _wait_for_media(page) -> None:
             timeout=10000,
         )
     except BrowserTimeout:
-        pass  # Standard metadata may still be available even without visible media.
+        pass
 
 
-# Replace visible media with data for the exact reel, when available.
 async def _add_reel_details(page, snapshot: dict, shortcode: str) -> None:
     documents = await page.locator(
         'script[type="application/json"]'
@@ -420,8 +397,6 @@ async def _add_reel_details(page, snapshot: dict, shortcode: str) -> None:
             snapshot[field] = details[field]
 
 
-# Add up to 19 more slides to the first slide already in the snapshot.
-# Scope the button to the article so we never navigate to another post.
 async def _collect_carousel(page, snapshot: dict) -> list[str]:
     next_button = page.locator(
         'article button:has(svg[aria-label="Next"]), '
@@ -474,7 +449,6 @@ async def _collect_carousel(page, snapshot: dict) -> list[str]:
     return ["Carousel inspection is limited to 20 slides."]
 
 
-# Open an authorized post, read its content, and return a consistent result.
 async def fetch_instagram(browser: BrowserService, url: str) -> dict:
     canonical, shortcode, route = normalize_url(url)
     async with browser.authenticated() as context:

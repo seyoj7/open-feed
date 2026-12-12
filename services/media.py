@@ -165,7 +165,6 @@ class MediaService:
         temporary = None
         try:
             validate_remote_url(url)
-            # No browser cookies, proxy credentials, or Authorization headers leave this service.
             opener = build_opener(ProxyHandler({}), SafeRedirects())
             request = Request(
                 url,
@@ -187,7 +186,6 @@ class MediaService:
                     "audio/webm": ".webm",
                 }
                 extension = extensions.get(content_type)
-                # Some Instagram audio-only MP4 files use the video/mp4 MIME type.
                 audio_mp4 = media["kind"] == "audio" and content_type == "video/mp4"
                 if extension is None or not (
                     content_type.startswith(media["kind"] + "/") or audio_mp4
@@ -242,7 +240,6 @@ class MediaService:
         except (OSError, HTTPException) as error:
             if isinstance(error, HTTPError):
                 error.close()
-            # Signed CDN URLs must not appear in error messages sent to clients/logs.
             raise RuntimeError(
                 "Media download failed. Access may be denied or its URL expired. "
                 "Fetch the original post with refresh=true before trying again."

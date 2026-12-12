@@ -44,8 +44,6 @@ def _env_key(root: Path) -> str:
 
 
 def _server_command(root: Path) -> str:
-    # The client's command setting uses shell-style quoting inside a CSV field.
-    # subprocess itself always receives an argument list, never shell=True.
     command = shlex.join(
         [Path(sys.executable).as_posix(), (root / "server.py").as_posix(), "serve"]
     )
@@ -60,7 +58,6 @@ def _stop_process(process: subprocess.Popen) -> None:
     if process.poll() is not None:
         return
     try:
-        # Ctrl+C reaches the foreground tunnel too; give it time to close its MCP child.
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
         if os.name == "nt":
@@ -180,7 +177,6 @@ def run_tunnel(root: Path, detailed_logs: bool = False) -> None:
         if not detailed_logs:
             arguments.extend(["--log.level", "warn", "--log.format", "struct-text"])
         process = subprocess.Popen(arguments, env=environment, cwd=root)
-        # The child inherited its own copy; retain no extra key in our environment copy.
         environment.pop("CONTROL_PLANE_API_KEY", None)
         code = process.wait()
         if code:

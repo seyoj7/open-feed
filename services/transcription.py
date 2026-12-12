@@ -112,7 +112,6 @@ def _transcribe_groq(path: Path, language: str | None) -> dict:
         raise RuntimeError(
             "Set a valid GROQ_API_KEY in the server environment or private .env file."
         )
-    # TemporaryFile is removed on success and on every error, including retry exhaustion.
     with tempfile.TemporaryFile() as audio:
         _extract_audio(path, audio)
         size = audio.seek(0, 2)
@@ -183,7 +182,6 @@ def _transcribe_groq(path: Path, language: str | None) -> dict:
     raise RuntimeError("Groq transcription retry attempts exhausted. Try again later.")
 
 
-# Include recognition settings in cache keys so old decoding results are not reused.
 DECODING_OPTIONS = {
     "beam_size": 1,
     "condition_on_previous_text": False,
@@ -218,7 +216,6 @@ class TranscriptionService:
         try:
             from faster_whisper.utils import download_model
 
-            # Fail before starting a network download when the cache is unwritable.
             with tempfile.TemporaryFile(dir=MODELS) as probe:
                 probe.write(b"OpenFeed model cache write check")
             download_model(MODEL, cache_dir=str(MODELS))
@@ -228,7 +225,6 @@ class TranscriptionService:
                 "Check that your OS user has write access to this folder."
             ) from None
         except Exception as error:
-            # Do not echo HTTP exceptions that could contain signed URLs or tokens.
             raise RuntimeError(
                 f"Model download failed ({type(error).__name__}). "
                 "Check internet access to Hugging Face and available disk space. "

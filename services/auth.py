@@ -80,7 +80,6 @@ class SessionStore:
             raise ValueError(
                 "Login was not completed. No valid Instagram session cookie found."
             )
-        # Persist only Instagram data; never a complete browser profile.
         filtered_state: StorageState = {
             "cookies": [
                 cookie
@@ -127,7 +126,6 @@ class SessionStore:
             ) from None
 
     def forget(self) -> None:
-        # Obtain the backend first so a locked keyring does not cause silent partial logout.
         backend = self._backend()
         try:
             backend.delete_password(SERVICE, self.account)

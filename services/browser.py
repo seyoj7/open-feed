@@ -30,7 +30,6 @@ LOGIN_BLOCKED_PATHS = VERIFICATION_PATHS + (
 )
 
 
-# Hide only Camoufox's canvas readback notice; keep other runtime warnings visible.
 warnings.filterwarnings(
     "ignore",
     message=r"^Canvas and WebGL readback return random data",
@@ -64,7 +63,6 @@ class BrowserSession:
                 )
                 return self.context
 
-            # Keep browser launcher output off MCP's stdout protocol stream.
             self.stack.enter_context(contextlib.redirect_stdout(sys.stderr))
             browser = await self.stack.enter_async_context(
                 AsyncCamoufox(

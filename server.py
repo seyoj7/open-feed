@@ -29,7 +29,6 @@ REEL_RESPONSE_SECONDS = 100
 
 def ensure_storage() -> None:
     for directory in (STORAGE, SESSIONS, DOWNLOADS, MODELS):
-        # Windows inherits the workspace ACL; POSIX directories are owner-only.
         directory.mkdir(
             parents=True, exist_ok=True, mode=0o777 if os.name == "nt" else 0o700
         )
@@ -149,7 +148,7 @@ class OpenFeed:
                             "cached": True,
                         }
                 except (ValueError, OSError):
-                    pass  # Missing, changed, or out-of-directory files are never reused.
+                    pass
         result = self.media.download(media)
         if media["kind"] == "video":
             self.database.save_download(
@@ -180,7 +179,7 @@ class OpenFeed:
                         "next_step": "Call get_instagram_content again with this URL and refresh=false. "
                         "Wait for status=complete before summarizing the video's speech.",
                     }
-                self._reel_jobs.clear()  # Finished transcripts are already persisted in SQLite.
+                self._reel_jobs.clear()
                 video = await asyncio.to_thread(
                     self.download_media, content["id"], index, reuse=not refresh
                 )
@@ -193,7 +192,6 @@ class OpenFeed:
                 job = asyncio.create_task(
                     asyncio.to_thread(self.transcription.transcribe, video["path"])
                 )
-                # A request may time out or disconnect; keep the task and consume any exception safely.
                 job.add_done_callback(
                     lambda task: task.exception() if not task.cancelled() else None
                 )
@@ -255,7 +253,6 @@ class OpenFeed:
                     self.download_media, content["id"], index, reuse=not refresh
                 )
             except (ValueError, RuntimeError) as error:
-                # Do not repeat a refused download for the other modality.
                 unavailable = {"status": "unavailable", "message": str(error)}
                 if include_frames:
                     result["visuals"] = unavailable.copy()
@@ -569,7 +566,6 @@ def main() -> None:
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
     logging.getLogger().addFilter(DiscoveryProbeLogFilter())
-    # Do not let dependency HTTP/debug logging expose signed URLs or browser state.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     command = args.command or "serve"
     if command == "serve":
