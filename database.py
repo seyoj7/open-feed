@@ -1,7 +1,7 @@
 import json
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,18 +14,22 @@ class Database:
     def __init__(self, path: Path):
         self.path = path
 
+    @contextmanager
     def connect(self):
         self.path.parent.mkdir(
             parents=True, exist_ok=True, mode=0o777 if os.name == "nt" else 0o700
         )
         connection = sqlite3.connect(self.path, timeout=10)
-        connection.row_factory = sqlite3.Row
-        if os.name != "nt":
-            self.path.chmod(0o600)
-        return connection
+        try:
+            connection.row_factory = sqlite3.Row
+            if os.name != "nt": self.path.chmod(0o600)
+            with connection:
+                yield connection
+        finally:
+            connection.close()
 
     def initialize(self) -> None:
-        with closing(self.connect()) as connection, connection:
+        with self.connect() as connection:
             connection.executescript("""
                 CREATE TABLE IF NOT EXISTS content (
                     id TEXT PRIMARY KEY,
@@ -50,7 +54,7 @@ class Database:
 
     def save_content(self, content: dict) -> dict:
         content = {**content, "fetched_at": utc_now()}
-        with closing(self.connect()) as connection, connection:
+        with self.connect() as connection:
             connection.execute(
                 """INSERT INTO content VALUES (?, ?, ?, ?, ?)
                    ON CONFLICT(id) DO UPDATE SET
@@ -65,17 +69,20 @@ class Database:
             )
         return content
 
-    def get_content(self, content_id: str) -> dict | None:
-        with closing(self.connect()) as connection, connection:
-            row = connection.execute(
-                "SELECT data FROM content WHERE id = ?", (content_id,)
-            ).fetchone()
+    def _get_json(self, query: str, params: tuple) -> dict | None:
+        with self.connect() as connection:
+            row = connection.execute(query, params).fetchone()
         return json.loads(row["data"]) if row else None
+
+    def get_content(self, content_id: str) -> dict | None:
+        return self._get_json(
+            "SELECT data FROM content WHERE id = ?", (content_id,)
+        )
 
     def list_content(self, limit: int = 20, offset: int = 0) -> list[dict]:
         if not 1 <= limit <= 100 or offset < 0:
             raise ValueError("limit must be 1–100 and offset must be nonnegative.")
-        with closing(self.connect()) as connection, connection:
+        with self.connect() as connection:
             rows = connection.execute(
                 """SELECT id, platform, url, fetched_at FROM content
                    ORDER BY fetched_at DESC, id LIMIT ? OFFSET ?""",
@@ -84,26 +91,22 @@ class Database:
         return [dict(row) for row in rows]
 
     def get_transcript(self, cache_key: str) -> dict | None:
-        with closing(self.connect()) as connection, connection:
-            row = connection.execute(
-                "SELECT data FROM transcripts WHERE cache_key = ?", (cache_key,)
-            ).fetchone()
-        return json.loads(row["data"]) if row else None
+        return self._get_json(
+            "SELECT data FROM transcripts WHERE cache_key = ?", (cache_key,)
+        )
 
     def get_download(
         self, content_id: str, media_index: int, source_key: str
     ) -> dict | None:
-        with closing(self.connect()) as connection, connection:
-            row = connection.execute(
-                "SELECT data FROM media_downloads WHERE content_id = ? AND media_index = ? AND source_key = ?",
-                (content_id, media_index, source_key),
-            ).fetchone()
-        return json.loads(row["data"]) if row else None
+        return self._get_json(
+            "SELECT data FROM media_downloads WHERE content_id = ? AND media_index = ? AND source_key = ?",
+            (content_id, media_index, source_key),
+        )
 
     def save_download(
         self, content_id: str, media_index: int, source_key: str, data: dict
     ) -> None:
-        with closing(self.connect()) as connection, connection:
+        with self.connect() as connection:
             connection.execute(
                 "INSERT OR REPLACE INTO media_downloads VALUES (?, ?, ?, ?)",
                 (
@@ -115,7 +118,7 @@ class Database:
             )
 
     def save_transcript(self, cache_key: str, transcript: dict) -> None:
-        with closing(self.connect()) as connection, connection:
+        with self.connect() as connection:
             connection.execute(
                 "INSERT OR REPLACE INTO transcripts VALUES (?, ?, ?)",
                 (cache_key, json.dumps(transcript, ensure_ascii=False), utc_now()),

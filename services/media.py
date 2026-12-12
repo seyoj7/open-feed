@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
+from config import DOWNLOADS, MAX_DOWNLOAD_BYTES, MAX_TRANSCRIPTION_SECONDS
 from platforms.instagram import media_url_allowed
 
 
@@ -35,9 +36,6 @@ class SafeRedirects(HTTPRedirectHandler):
 
 
 class MediaService:
-    def __init__(self, settings: dict):
-        self.settings = settings
-
     def download(self, media: dict) -> dict:
         if media.get("kind") != "video":
             return self._download_file(media)
@@ -49,12 +47,12 @@ class MediaService:
             info = self._video_info(files[0], media.get("duration"))
             result = video
             if not info["has_audio"] and media.get("audio_url"):
-                remaining = self.settings["max_download_bytes"] - video["bytes"]
+                remaining = MAX_DOWNLOAD_BYTES - video["bytes"]
                 audio = self._download_file(
                     {"kind": "audio", "url": media["audio_url"]}, remaining
                 )
                 files.append(Path(audio["path"]))
-                combined = self.settings["downloads"] / (uuid.uuid4().hex + ".mp4")
+                combined = DOWNLOADS / (uuid.uuid4().hex + ".mp4")
                 files.append(combined)
                 self._combine_tracks(files[0], files[1], combined)
                 info = self._video_info(combined, media.get("duration"))
@@ -65,7 +63,7 @@ class MediaService:
                     "bytes": combined.stat().st_size,
                     "content_type": "video/mp4",
                 }
-            if result["bytes"] > self.settings["max_download_bytes"]:
+            if result["bytes"] > MAX_DOWNLOAD_BYTES:
                 raise ValueError("Media exceeds the 100 MiB download limit.")
             keep = Path(result["path"])
             return {**result, **info}
@@ -91,7 +89,7 @@ class MediaService:
                 )
                 if not math.isfinite(duration) or duration <= 0:
                     raise ValueError("The retrieved video has no known duration.")
-                if duration > self.settings["max_transcription_seconds"]:
+                if duration > MAX_TRANSCRIPTION_SECONDS:
                     raise ValueError(
                         "Reel retrieval is limited to 30 minutes per file."
                     )
@@ -160,9 +158,7 @@ class MediaService:
             ) from None
 
     def _download_file(self, media: dict, byte_limit: int | None = None) -> dict:
-        limit = (
-            self.settings["max_download_bytes"] if byte_limit is None else byte_limit
-        )
+        limit = MAX_DOWNLOAD_BYTES if byte_limit is None else byte_limit
         if limit <= 0:
             raise ValueError("Media exceeds the 100 MiB download limit.")
         url = media["url"]
@@ -211,13 +207,13 @@ class MediaService:
                 length = response.headers.get("Content-Length")
                 if length and int(length) > limit:
                     raise ValueError("Media exceeds the 100 MiB download limit.")
-                self.settings["downloads"].mkdir(
+                DOWNLOADS.mkdir(
                     parents=True,
                     exist_ok=True,
                     mode=0o777 if os.name == "nt" else 0o700,
                 )
                 descriptor, temporary = tempfile.mkstemp(
-                    dir=self.settings["downloads"], suffix=".part"
+                    dir=DOWNLOADS, suffix=".part"
                 )
                 total = 0
                 with os.fdopen(descriptor, "wb") as output:
@@ -234,9 +230,7 @@ class MediaService:
                     raise ValueError("CDN returned an incomplete media file.")
                 if content_range and total != int(content_range.rsplit("/", 1)[1]):
                     raise ValueError("CDN returned an incomplete media file.")
-                destination = self.settings["downloads"] / (
-                    uuid.uuid4().hex + extension
-                )
+                destination = DOWNLOADS / (uuid.uuid4().hex + extension)
                 if os.name != "nt":
                     Path(temporary).chmod(0o600)
                 os.replace(temporary, destination)
@@ -258,7 +252,7 @@ class MediaService:
                 Path(temporary).unlink(missing_ok=True)
 
     def local_video(self, path: str) -> Path:
-        root = self.settings["downloads"].resolve()
+        root = DOWNLOADS.resolve()
         candidate = Path(path).expanduser()
         if not candidate.is_absolute():
             candidate = root / candidate
@@ -277,6 +271,6 @@ class MediaService:
             ".wav",
         }:
             raise ValueError("Choose an MP4, WebM, MOV, MKV, M4A, MP3, or WAV file.")
-        if not 0 < candidate.stat().st_size <= self.settings["max_download_bytes"]:
+        if not 0 < candidate.stat().st_size <= MAX_DOWNLOAD_BYTES:
             raise ValueError("The media file must be nonempty and at most 100 MiB.")
         return candidate

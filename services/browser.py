@@ -7,15 +7,15 @@ from types import TracebackType
 from urllib.parse import urlsplit
 
 from camoufox.async_api import AsyncCamoufox
-from playwright.async_api import (
-    Browser,
+from playwright.async_api import (Browser,
     BrowserContext,
     Error as BrowserError,
     StorageState,
 )
 
 
-from services.auth import SessionStore, has_session_cookie
+from config import HEADLESS, REQUEST_INTERVAL, WINDOW_SIZE
+from services.auth import INSTAGRAM_DOMAINS, SessionStore, has_session_cookie
 
 VERIFICATION_PATHS = (
     "/auth_platform/",
@@ -47,43 +47,43 @@ class BrowserSession:
         self.stack = contextlib.AsyncExitStack()
 
     async def __aenter__(self) -> BrowserContext:
-        service = self.service
         try:
             if self.authenticated:
-                await self.stack.enter_async_context(service._lock)
-                state = await asyncio.to_thread(service.sessions.load)
+                await self.stack.enter_async_context(self.service._lock)
+                state = await asyncio.to_thread(self.service.sessions.load)
                 await asyncio.sleep(
                     max(
                         0,
-                        service.settings["request_interval"]
-                        - (time.monotonic() - service._last_request),
+                        REQUEST_INTERVAL
+                        - (time.monotonic() - self.service._last_request),
                     )
                 )
-                service._last_request = time.monotonic()
+                self.service._last_request = time.monotonic()
                 self.context = await self.stack.enter_async_context(
-                    service.open(state=state)
+                    self.service.open(state=state)
                 )
-            else:
-                # Keep browser launcher output off MCP's stdout protocol stream.
-                self.stack.enter_context(contextlib.redirect_stdout(sys.stderr))
-                browser = await self.stack.enter_async_context(
-                    AsyncCamoufox(
-                        headless=False if self.manual else service.settings["headless"],
-                        persistent_context=False,
-                        window=service.settings["window_size"],
-                    )
+                return self.context
+
+            # Keep browser launcher output off MCP's stdout protocol stream.
+            self.stack.enter_context(contextlib.redirect_stdout(sys.stderr))
+            browser = await self.stack.enter_async_context(
+                AsyncCamoufox(
+                    headless=False if self.manual else HEADLESS,
+                    persistent_context=False,
+                    window=WINDOW_SIZE,
                 )
-                if not isinstance(browser, Browser):
-                    raise RuntimeError(
-                        "Camoufox must return a Browser for a nonpersistent session."
-                    )
-                self.context = await browser.new_context(
-                    storage_state=self.state,
-                    locale="en-US",
-                    accept_downloads=False,
-                    no_viewport=True,
+            )
+            if not isinstance(browser, Browser):
+                raise RuntimeError(
+                    "Camoufox must return a Browser for a nonpersistent session."
                 )
-                self.stack.push_async_callback(self.context.close)
+            self.context = await browser.new_context(
+                storage_state=self.state,
+                locale="en-US",
+                accept_downloads=False,
+                no_viewport=True,
+            )
+            self.stack.push_async_callback(self.context.close)
             return self.context
         except BaseException:
             await self.stack.aclose()
@@ -104,8 +104,7 @@ class BrowserSession:
 
 
 class BrowserService:
-    def __init__(self, settings: dict, sessions: SessionStore):
-        self.settings = settings
+    def __init__(self, sessions: SessionStore):
         self.sessions = sessions
         self._lock = asyncio.Lock()
         self._last_request = 0.0
@@ -147,26 +146,24 @@ class BrowserService:
                             "Login cancelled: browser closed before a session was saved."
                         ) from None
                     raise
-                page_urls = [urlsplit(tab.url) for tab in pages]
-                instagram_urls = [
-                    url for url in page_urls
-                    if url.scheme == "https"
-                    and url.hostname in {"www.instagram.com", "instagram.com"}
-                ]
-                logged_in_page = any(
-                    not any(part in url.path for part in LOGIN_BLOCKED_PATHS)
-                    for url in instagram_urls
-                )
-                verification_pending = any(
-                    any(part in url.path for part in VERIFICATION_PATHS)
-                    for url in instagram_urls
-                )
-                if (
-                    has_session_cookie(state)
-                    and logged_in_page
-                    and not verification_pending
-                ):
-                    await asyncio.to_thread(self.sessions.save, state)
-                    print("Encrypted Instagram session saved locally.", file=sys.stderr)
-                    return
+                if has_session_cookie(state):
+                    instagram_paths = [
+                        url.path
+                        for tab in pages
+                        if (url := urlsplit(tab.url)).scheme == "https"
+                        and url.hostname in INSTAGRAM_DOMAINS
+                    ]
+                    if any(
+                        not any(part in path for part in LOGIN_BLOCKED_PATHS)
+                        for path in instagram_paths
+                    ) and not any(
+                        any(part in path for part in VERIFICATION_PATHS)
+                        for path in instagram_paths
+                    ):
+                        await asyncio.to_thread(self.sessions.save, state)
+                        print(
+                            "Encrypted Instagram session saved locally.",
+                            file=sys.stderr,
+                        )
+                        return
                 await asyncio.sleep(1)

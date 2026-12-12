@@ -13,7 +13,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.utilities.types import Image
 from mcp.types import TextContent
 
-from config import SETTINGS
+from config import DATABASE, DOWNLOADS, MODELS, SESSIONS, STORAGE
 from database import Database
 from platforms.instagram import fetch_instagram, normalize_url
 from services.auth import SessionStore
@@ -27,9 +27,8 @@ REEL_TRANSCRIPT_WAIT_SECONDS = 90
 REEL_RESPONSE_SECONDS = 100
 
 
-def ensure_storage(settings: dict) -> None:
-    for key in ("storage", "sessions", "downloads", "models"):
-        directory = settings[key]
+def ensure_storage() -> None:
+    for directory in (STORAGE, SESSIONS, DOWNLOADS, MODELS):
         # Windows inherits the workspace ACL; POSIX directories are owner-only.
         directory.mkdir(
             parents=True, exist_ok=True, mode=0o777 if os.name == "nt" else 0o700
@@ -92,15 +91,14 @@ def _reel_video_index(content: dict) -> int:
 
 class OpenFeed:
 
-    def __init__(self, settings: dict):
-        ensure_storage(settings)
-        self.settings = settings
-        self.database = Database(settings["database"])
+    def __init__(self):
+        ensure_storage()
+        self.database = Database(DATABASE)
         self.database.initialize()
-        self.sessions = SessionStore(settings)
-        self.browser = BrowserService(settings, self.sessions)
-        self.media = MediaService(settings)
-        self.transcription = TranscriptionService(settings, self.database, self.media)
+        self.sessions = SessionStore()
+        self.browser = BrowserService(self.sessions)
+        self.media = MediaService()
+        self.transcription = TranscriptionService(self.database, self.media)
         self._reel_jobs: dict[str, asyncio.Task[dict]] = {}
         self._reel_start_lock = asyncio.Lock()
 
@@ -315,8 +313,8 @@ class OpenFeed:
         }
 
 
-def create_server(settings: dict | None = None) -> FastMCP:
-    app = OpenFeed(settings if settings is not None else SETTINGS.copy())
+def create_server() -> FastMCP:
+    app = OpenFeed()
     mcp = FastMCP(
         "OpenFeed MCP",
         instructions="Access only Instagram content the user is permitted to retrieve. "
@@ -583,7 +581,7 @@ def main() -> None:
                 Path(__file__).resolve().parent, detailed_logs=args.detailed_logs
             )
             return
-        app = OpenFeed(SETTINGS.copy())
+        app = OpenFeed()
         if command == "login":
             asyncio.run(app.browser.manual_login())
         elif command == "logout":
@@ -595,7 +593,7 @@ def main() -> None:
             app.transcription.prepare_model()
             print("Local transcription model ready.")
         else:
-            print(f"Local storage initialized: {app.settings['storage']}")
+            print(f"Local storage initialized: {STORAGE}")
     except (ValueError, RuntimeError) as error:
         parser.exit(1, f"{error}\n")
     except KeyboardInterrupt:

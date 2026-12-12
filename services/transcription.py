@@ -13,6 +13,7 @@ from pathlib import Path
 import av
 import httpx
 
+from config import MAX_TRANSCRIPTION_SECONDS, MODEL, MODELS, TRANSCRIPTION_BACKEND
 from database import Database
 from services.media import MediaService
 
@@ -202,11 +203,10 @@ def check_transcript(text: str) -> None:
 
 
 class TranscriptionService:
-    def __init__(self, settings: dict, database: Database, media: MediaService):
-        self.settings = settings
+    def __init__(self, database: Database, media: MediaService):
         self.database = database
         self.media = media
-        self.backend = settings.get("transcription_backend", "local").strip().lower()
+        self.backend = TRANSCRIPTION_BACKEND.strip().lower()
         if self.backend not in {"local", "groq"}:
             raise ValueError(
                 "TRANSCRIPTION_BACKEND in config.py must be local or groq."
@@ -219,14 +219,12 @@ class TranscriptionService:
             from faster_whisper.utils import download_model
 
             # Fail before starting a network download when the cache is unwritable.
-            with tempfile.TemporaryFile(dir=self.settings["models"]) as probe:
+            with tempfile.TemporaryFile(dir=MODELS) as probe:
                 probe.write(b"OpenFeed model cache write check")
-            download_model(
-                self.settings["model"], cache_dir=str(self.settings["models"])
-            )
+            download_model(MODEL, cache_dir=str(MODELS))
         except PermissionError:
             raise RuntimeError(
-                f"Cannot write model files in {self.settings['models']}. "
+                f"Cannot write model files in {MODELS}. "
                 "Check that your OS user has write access to this folder."
             ) from None
         except Exception as error:
@@ -243,10 +241,10 @@ class TranscriptionService:
 
             try:
                 self._model = WhisperModel(
-                    self.settings["model"],
+                    MODEL,
                     device="cpu",
                     compute_type="int8",
-                    download_root=str(self.settings["models"]),
+                    download_root=str(MODELS),
                     local_files_only=True,
                 )
             except Exception:
@@ -272,7 +270,7 @@ class TranscriptionService:
             key = hashlib.sha256(
                 json.dumps(
                     (
-                        [digest, self.settings["model"], language, DECODING_OPTIONS]
+                        [digest, MODEL, language, DECODING_OPTIONS]
                         if backend == "local"
                         else [
                             digest,
@@ -327,7 +325,7 @@ class TranscriptionService:
             result = {
                 "path": str(file),
                 "sha256": digest,
-                "model": self.settings["model"],
+                "model": MODEL,
                 "language": info.language,
                 "duration": info.duration,
                 "text": text,
@@ -344,10 +342,7 @@ class TranscriptionService:
                         "Media must have an audio track and a known duration."
                     )
                 duration = container.duration / av.time_base
-                if (
-                    duration <= 0
-                    or duration > self.settings["max_transcription_seconds"]
-                ):
+                if duration <= 0 or duration > MAX_TRANSCRIPTION_SECONDS:
                     raise ValueError(
                         "Media exceeds the configured transcription duration limit."
                     )
